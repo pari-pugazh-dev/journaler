@@ -7,7 +7,7 @@
     leave-from-class="translate-y-0"
     leave-to-class="-translate-y-full">
     <div
-      v-show="titlebarStore.isVisible"
+      v-show="editorStore.chromeVisible"
       class="fixed top-0 right-0 z-50 flex h-10 flex-row gap-0">
       <!-- Minimize Button -->
 
@@ -22,14 +22,14 @@
 
       <button
         class="h-10 px-4 hover:bg-zinc-300 active:bg-zinc-400 active:hover:bg-zinc-700 dark:hover:bg-zinc-800"
-        title="Maximize"
+        :title="isMaximized ? 'Restore' : 'Maximize'"
         @click="toggleMaximize">
         <IconMaximize
           v-if="!isMaximized"
           class="size-4 text-zinc-700 dark:text-zinc-400" />
         <IconRestore
           v-else
-          class="size-3 text-zinc-700 dark:text-zinc-400" />
+          class="size-4 text-zinc-700 dark:text-zinc-400" />
       </button>
 
       <!-- Close Button -->
@@ -46,15 +46,17 @@
 
 <script setup lang="ts">
 import { useWindowControls } from "@/composables/use-window-controls";
-import { useTitlebarStore } from "@/store/titlebar-store";
-import IconRestore from "~icons/fluent-mdl2/chrome-restore";
-import IconClose from "~icons/mdi/close";
-import IconMaximize from "~icons/mdi/maximize";
-import IconMinimize from "~icons/mdi/minimize";
+import { useEditorStore } from "@/store/editor-store";
+import {
+  X as IconClose,
+  Square as IconMaximize,
+  Minus as IconMinimize,
+  Copy as IconRestore
+} from "lucide-vue-next";
 
 // ------------------------ Variables
 
-const titlebarStore = useTitlebarStore();
+const editorStore = useEditorStore();
 const { isMaximized, minimize, toggleMaximize, close } = useWindowControls();
 </script>
 

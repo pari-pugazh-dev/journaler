@@ -1,3 +1,4 @@
+import { journalVisibleText } from "../../../shared/utils/journal-emphasis.ts";
 import type { JournalEntry } from "@shared/types/journal-entry";
 
 export interface SearchMatch {
@@ -44,22 +45,35 @@ export function searchEntries(entries: JournalEntry[], query: string): SearchMat
   const matches: SearchMatch[] = [];
 
   for (const entry of entries) {
-    const content = entry.content;
+    const { text: content, offsets } = journalVisibleText(entry.content);
 
     if (content.trim() === "") continue;
 
     const haystack = content.toLowerCase();
+    const originalPositions: { start: number; end: number }[] = [];
+    if (haystack.length !== content.length) {
+      let offset = 0;
+      for (const character of content) {
+        const next = offset + character.length;
+        for (let i = 0; i < character.toLowerCase().length; i++) {
+          originalPositions.push({ start: offset, end: next });
+        }
+        offset = next;
+      }
+    }
 
     let from = 0;
     let matchIndex = 0;
 
     while (from <= haystack.length) {
-      const startOffset = haystack.indexOf(needle, from);
-
-      if (startOffset === -1) break;
-
-      const endOffset = startOffset + needle.length;
-      const snippetParts = buildSnippet(content, startOffset, endOffset);
+      const start = haystack.indexOf(needle, from);
+      if (start === -1) break;
+      const end = start + needle.length;
+      const plainStart = originalPositions[start]?.start ?? start;
+      const plainEnd = originalPositions[end - 1]?.end ?? end;
+      const startOffset = offsets?.[plainStart] ?? plainStart;
+      const endOffset = offsets ? (offsets[plainEnd - 1] ?? plainEnd - 1) + 1 : plainEnd;
+      const snippetParts = buildSnippet(content, plainStart, plainEnd);
 
       matches.push({
         date: entry.date,
@@ -70,7 +84,7 @@ export function searchEntries(entries: JournalEntry[], query: string): SearchMat
       });
 
       matchIndex += 1;
-      from = startOffset + 1;
+      from = start + 1;
     }
   }
 
@@ -83,4 +97,14 @@ export function searchEntries(entries: JournalEntry[], query: string): SearchMat
   });
 
   return matches;
+}
+
+export function recheckMatch(entry: JournalEntry, query: string, previous: SearchMatch) {
+  const matches = searchEntries([entry], query);
+  return (
+    matches.find(
+      ({ startOffset, endOffset }) =>
+        startOffset === previous.startOffset && endOffset === previous.endOffset
+    ) ?? matches[previous.matchIndex]
+  );
 }

@@ -33,9 +33,8 @@
 import { Button } from "@/components/ui/button";
 import { useJournalStore } from "@/store/journal-store";
 import { isToday } from "@shared/utils/date-utils";
+import { ChevronLeft as IconChevronLeft, ChevronRight as IconChevronRight } from "lucide-vue-next";
 import { computed } from "vue";
-import IconChevronLeft from "~icons/mdi/chevron-left";
-import IconChevronRight from "~icons/mdi/chevron-right";
 
 // ------------------------ Variables
 

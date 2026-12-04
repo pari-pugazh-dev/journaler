@@ -1,71 +1,47 @@
-import { useTitlebarStore } from "@/store/titlebar-store";
+import { useSideMenuStore } from "@/store/side-menu-store";
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { computed, ref, watch } from "vue";
 
 export const useEditorStore = defineStore("editor", () => {
-  // ------------------------ Variables
-
   const isTyping = ref(false);
   const focusMode = ref(true);
   const content = ref("");
-  const chromeVisible = ref(true);
+  const sideMenuStore = useSideMenuStore();
 
-  const titlebarStore = useTitlebarStore();
+  const chromeVisible = computed(
+    () => !focusMode.value || !isTyping.value || sideMenuStore.isVisible
+  );
 
-  let refreshTimeout: ReturnType<typeof setTimeout> | null = null;
-
-  // ------------------------ Functions
-
-  const setChromeVisible = async (state: boolean) => {
-    const wasVisible = chromeVisible.value;
-    chromeVisible.value = state;
-    titlebarStore.setIsVisible(state);
-
-    // When chrome becomes visible, refresh drag regions after transition completes.
-    // Debounce to avoid multiple rapid calls (e.g., from mousemove events).
-    // See: https://github.com/electron/electron/issues/6970
-    if (state && !wasVisible) {
-      if (refreshTimeout) {
-        clearTimeout(refreshTimeout);
-      }
-      refreshTimeout = setTimeout(async () => {
-        await window.ipcRenderer?.refreshDragRegions();
-        refreshTimeout = null;
-      }, 60);
+  watch(chromeVisible, (visible, _previous, onCleanup) => {
+    const desktop = window.ipcRenderer;
+    if (!desktop) return;
+    if (!visible) {
+      void desktop.hideTitlebar();
+      return;
     }
-  };
 
-  const setIsTyping = (state: boolean) => {
-    isTyping.value = state;
-
-    if (focusMode.value) {
-      setChromeVisible(!state);
-    }
-  };
-
-  const setFocusMode = (state: boolean) => {
-    focusMode.value = state;
-  };
-
-  const toggleFocusMode = () => {
-    focusMode.value = !focusMode.value;
-  };
-
-  const setContent = (text: string) => {
-    content.value = text;
-  };
-
-  // ------------------------ Return
+    void desktop.showTitlebar();
+    // Electron recalculates custom drag regions after the title bar transition.
+    const refresh = setTimeout(() => void desktop.refreshDragRegions(), 60);
+    onCleanup(() => clearTimeout(refresh));
+  });
 
   return {
     isTyping,
-    setIsTyping,
+    setIsTyping: (value: boolean) => {
+      isTyping.value = value;
+    },
     focusMode,
-    setFocusMode,
-    toggleFocusMode,
+    setFocusMode: (value: boolean) => {
+      focusMode.value = value;
+    },
+    toggleFocusMode: () => {
+      focusMode.value = !focusMode.value;
+    },
     content,
-    setContent,
-    chromeVisible,
-    setChromeVisible
+    setContent: (value: string) => {
+      content.value = value;
+    },
+    chromeVisible
   };
 });

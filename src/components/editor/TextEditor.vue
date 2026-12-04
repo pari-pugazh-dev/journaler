@@ -11,16 +11,23 @@
 <script setup lang="ts">
 import CustomScrollbar from "@/components/shared/scrollbar/CustomScrollbar.vue";
 import { FocusParagraph } from "@/lib/editor/focus-paragraph.js";
+import { mapJournalOffset, serializeJournal } from "@/lib/editor/journal-content";
+import { createSpellcheck, spellcheckKey } from "@/lib/editor/spellcheck";
+import { recheckMatch } from "@/lib/search/search-entries";
 import { useEditorStore } from "@/store/editor-store";
 import { useJournalStore } from "@/store/journal-store";
 import { useSearchStore } from "@/store/search-store";
 import { useSettingsStore } from "@/store/settings-store";
+import { convertDateToFile } from "@shared/utils/date-utils";
+import { Extension } from "@tiptap/core";
 import { BackgroundColor, TextStyle } from "@tiptap/extension-text-style";
-import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { Editor, EditorContent } from "@tiptap/vue-3";
 import { storeToRefs } from "pinia";
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { toast } from "vue-sonner";
 
 interface EditorWithFocusMode extends Editor {
   commands: Editor["commands"] & {
@@ -44,7 +51,6 @@ const emit = defineEmits(["update:modelValue"]);
 // ------------------------ Variables
 
 const editor = ref<Editor>();
-const spellcheck = ref(false);
 const scrollContainer = ref<HTMLElement | null>(null);
 const isSettingContent = ref(false);
 
@@ -53,66 +59,50 @@ const { focusMode } = storeToRefs(useEditorStore());
 const journalStore = useJournalStore();
 const searchStore = useSearchStore();
 
-const { fontSize, textWidth, paragraphSpacing } = storeToRefs(useSettingsStore());
+const settingsStore = useSettingsStore();
+const { fontSize, textWidth, paragraphSpacing, spellcheck, spellcheckWords } =
+  storeToRefs(settingsStore);
+
+const searchHighlight = new PluginKey<DecorationSet>("search-highlight");
+const SearchHighlight = Extension.create({
+  name: "searchHighlight",
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: searchHighlight,
+        state: {
+          init: () => DecorationSet.empty,
+          apply: (transaction, previous) => {
+            const range: { from: number; to: number } | null | undefined =
+              transaction.getMeta(searchHighlight);
+            if (range) {
+              return DecorationSet.create(transaction.doc, [
+                Decoration.inline(range.from, range.to, {
+                  class: "search-highlight",
+                  style: "background-color: rgb(var(--accent-300) / 0.55)"
+                })
+              ]);
+            }
+            return range === null || transaction.docChanged ? DecorationSet.empty : previous;
+          }
+        },
+        props: { decorations: (state) => searchHighlight.getState(state) }
+      })
+    ];
+  }
+});
 
 let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
 
 // ------------------------ Helpers
 
-/**
- * Map a plain-text offset (JournalEntry.content / textToHtml rules) to a
- * ProseMirror document position. Blocks are separated by a single `\n`.
- */
-const mapPlainOffsetToPos = (doc: ProseMirrorNode, targetOffset: number): number | null => {
-  if (targetOffset < 0) return null;
-
-  let plainOffset = 0;
-  let isFirstBlock = true;
-  let result: number | null = null;
-
-  doc.forEach((block, blockPos) => {
-    if (result !== null) return;
-
-    if (!isFirstBlock) {
-      if (plainOffset === targetOffset) {
-        result = blockPos + 1;
-        return;
-      }
-      plainOffset += 1;
-    }
-    isFirstBlock = false;
-
-    if (plainOffset > targetOffset) return;
-
-    block.descendants((node, posInBlock) => {
-      if (result !== null) return false;
-      if (!node.isText || !node.text) return;
-
-      const absPos = blockPos + 1 + posInBlock;
-      const len = node.text.length;
-
-      if (plainOffset + len >= targetOffset) {
-        result = absPos + (targetOffset - plainOffset);
-        return false;
-      }
-
-      plainOffset += len;
-    });
-  });
-
-  if (result === null && plainOffset === targetOffset) {
-    result = doc.content.size;
-  }
-
-  return result;
-};
-
 const revealPlainTextRange = (startOffset: number, endOffset: number): boolean => {
-  if (!editor.value || endOffset <= startOffset) return false;
+  const entry = journalStore.current;
+  if (!editor.value || !entry || endOffset <= startOffset) return false;
 
   const { doc } = editor.value.state;
-  const from = mapPlainOffsetToPos(doc, startOffset);
-  const to = mapPlainOffsetToPos(doc, endOffset);
+  const from = mapJournalOffset(doc, entry.content, startOffset);
+  const to = mapJournalOffset(doc, entry.content, endOffset);
 
   if (from === null || to === null || to <= from) return false;
 
@@ -121,24 +111,15 @@ const revealPlainTextRange = (startOffset: number, endOffset: number): boolean =
     highlightClearTimer = null;
   }
 
-  editor.value
-    .chain()
-    .focus()
-    .setTextSelection({ from, to })
-    .setBackgroundColor("rgb(var(--accent-300) / 0.55)")
-    .run();
-
+  const instance = editor.value;
+  instance.view.dispatch(instance.state.tr.setMeta(searchHighlight, { from, to }));
+  instance.commands.focus(to, { scrollIntoView: false });
   scrollToCursor(true);
 
   highlightClearTimer = setTimeout(() => {
-    if (!editor.value) return;
-
-    editor.value
-      .chain()
-      .setTextSelection({ from, to })
-      .unsetBackgroundColor()
-      .setTextSelection(to)
-      .run();
+    if (editor.value === instance) {
+      instance.view.dispatch(instance.state.tr.setMeta(searchHighlight, null));
+    }
     highlightClearTimer = null;
   }, 1500);
 
@@ -150,8 +131,18 @@ const tryApplyPendingReveal = () => {
 
   if (!reveal || !editor.value) return;
 
-  revealPlainTextRange(reveal.startOffset, reveal.endOffset);
   searchStore.clearPendingReveal();
+  const entry = journalStore.current;
+  if (
+    !entry ||
+    settingsStore.libraryLocation !== reveal.library ||
+    convertDateToFile(entry.date) !== convertDateToFile(reveal.match.date)
+  )
+    return;
+  const match = recheckMatch(entry, reveal.query, reveal.match);
+  if (!match || !revealPlainTextRange(match.startOffset, match.endOffset)) {
+    toast.info("That search match is no longer available.");
+  }
 };
 
 const scrollToCursor = (smooth = true) => {
@@ -207,6 +198,12 @@ onMounted(() => {
       StarterKit,
       TextStyle,
       BackgroundColor,
+      SearchHighlight,
+      createSpellcheck({
+        isEnabled: () => spellcheck.value,
+        customWords: () => spellcheckWords.value,
+        addWord: settingsStore.addSpellingWord
+      }),
       FocusParagraph.configure({
         enabled: focusMode.value
       })
@@ -215,7 +212,7 @@ onMounted(() => {
     autofocus: "end",
     editorProps: {
       attributes: {
-        spellcheck: spellcheck.value.toString(),
+        spellcheck: "false",
         class: "text-lg p-4 mb-12"
       }
     },
@@ -241,7 +238,7 @@ onMounted(() => {
       scrollToCursor(!isSettingContent.value);
 
       if (editor.value) {
-        journalStore.updateContent(editor.value?.getText());
+        journalStore.updateContent(serializeJournal(editor.value.state.doc));
       }
     }
   });
@@ -278,7 +275,8 @@ watch(
 
     // Scroll to top after content is set (when switching entries)
     requestAnimationFrame(() => {
-      if (scrollContainer.value) {
+      const highlight = editor.value && searchHighlight.getState(editor.value.state);
+      if (scrollContainer.value && !highlight?.find().length) {
         scrollContainer.value.scrollTo({ top: 0, behavior: "auto" });
       }
       isSettingContent.value = false;
@@ -289,21 +287,20 @@ watch(
 watch(
   () => searchStore.pendingReveal,
   (reveal) => {
-    if (!reveal || !editor.value) return;
-
-    // Nested rAF: run after setContent → scroll-to-top so reveal is not undone.
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        tryApplyPendingReveal();
-      });
-    });
-  }
+    if (reveal) tryApplyPendingReveal();
+  },
+  { flush: "post" }
 );
 
-watch(spellcheck, (value) => {
-  if (editor.value) {
-    editor.value.view.dom.setAttribute("spellcheck", value.toString());
-  }
+watch(
+  () => journalStore.editingPaused,
+  (paused) => editor.value?.setEditable(!paused, false),
+  { flush: "sync" }
+);
+
+watch([spellcheck, spellcheckWords], () => {
+  const view = editor.value?.view;
+  if (view) view.dispatch(view.state.tr.setMeta(spellcheckKey, true));
 });
 
 watch(paragraphSpacing, (value) => {
@@ -344,7 +341,6 @@ const focusEnd = () => {
 // ------------------------ Expose
 
 defineExpose({
-  spellcheck,
   paragraphSpacing,
   focusEnd,
   revealPlainTextRange

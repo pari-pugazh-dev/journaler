@@ -3,7 +3,6 @@ import tailwindcss from "@tailwindcss/vite";
 import vue from "@vitejs/plugin-vue";
 import path from "node:path";
 import { fileURLToPath, URL } from "node:url";
-import Icons from "unplugin-icons/vite";
 import { defineConfig } from "vite";
 import electron from "vite-plugin-electron/simple";
 import vueDevTools from "vite-plugin-vue-devtools";
@@ -19,10 +18,21 @@ export default defineConfig({
     vueDevTools(),
     tailwindcss(),
     tsconfigPaths(),
-    Icons({
-      compiler: "vue3",
-      autoInstall: true
-    }),
+    {
+      name: "journaler-content-security",
+      apply: "build",
+      transformIndexHtml: () => [
+        {
+          tag: "meta",
+          attrs: {
+            "http-equiv": "Content-Security-Policy",
+            content:
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+          },
+          injectTo: "head-prepend"
+        }
+      ]
+    },
     electron({
       main: {
         entry: "electron/main.ts",

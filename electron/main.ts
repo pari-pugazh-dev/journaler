@@ -1,4 +1,13 @@
 import { FileService } from "./services/file-service";
+import { JournalBackup } from "./services/journal-backup";
+import { JournalCredentialAttempts } from "./services/journal-credential-attempts";
+import { exportJournalPdf } from "./services/journal-pdf";
+import {
+  createRecoveryKey,
+  IncorrectJournalCredential,
+  type JournalVault,
+  writeAtomically
+} from "./services/journal-vault";
 import { DEFAULT_SETTINGS } from "@shared/constants/settings-defaults";
 import { JournalEntry } from "@shared/types/journal-entry";
 import { type SettingsConfig } from "@shared/types/settings-config";
@@ -9,10 +18,19 @@ import {
   isFutureDate
 } from "@shared/utils/date-utils";
 import "dotenv/config";
-import { app, BrowserWindow, dialog, ipcMain, screen } from "electron";
-import fsPromises from "node:fs/promises";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  type IpcMainInvokeEvent,
+  Menu,
+  type MenuItemConstructorOptions,
+  screen,
+  shell
+} from "electron";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // ------------------------ Path Setup
 
@@ -43,13 +61,100 @@ const IS_WIN = process.platform === "win32";
 const defaultRoot = path.join(app.getPath("documents"), "Journaler");
 const settingsPath = path.join(app.getPath("appData"), "Journaler", "settings.json");
 
-const fileService = new FileService(defaultRoot, settingsPath);
+let fileService = new FileService(defaultRoot, settingsPath);
+const backups = new JournalBackup(path.join(app.getPath("userData"), "journal-backup-settings"));
+const credentialAttempts = new JournalCredentialAttempts(
+  path.join(app.getPath("userData"), "journal-credential-attempts"),
+  writeAtomically
+);
+let libraryChanging = false;
+let activeLibraryOperations = 0;
+
+function operationError(error: unknown) {
+  return {
+    success: false as const,
+    error: error instanceof Error ? error.message : "Journal operation failed."
+  };
+}
+
+async function verifyJournalCredential(vault: JournalVault, verify: () => Promise<void>) {
+  const id = await vault.credentialId();
+  const state = await credentialAttempts.check(id);
+  try {
+    await verify();
+  } catch (error) {
+    if (error instanceof IncorrectJournalCredential) {
+      const cooldown = await credentialAttempts.recordFailure(id, state);
+      if (cooldown) throw new Error(cooldown);
+    }
+    throw error;
+  }
+  await credentialAttempts.reset(id);
+}
+
+async function useLibrary<T>(action: (library: FileService) => Promise<T>) {
+  if (libraryChanging)
+    return operationError(new Error("A journal security operation is in progress."));
+  activeLibraryOperations++;
+  try {
+    return await action(fileService);
+  } catch (error) {
+    return operationError(error);
+  } finally {
+    activeLibraryOperations--;
+  }
+}
+
+async function changeLibrary<T>(action: (library: FileService) => Promise<T>) {
+  if (libraryChanging || activeLibraryOperations) {
+    return operationError(new Error("The journal library is busy. Please try again."));
+  }
+  libraryChanging = true;
+  try {
+    return await action(fileService);
+  } catch (error) {
+    return operationError(error);
+  } finally {
+    libraryChanging = false;
+  }
+}
 
 // ---------------------- Create Renderer(s)
 
 let win: BrowserWindow | null;
+let closeHandlerReady = false;
+let closePending = false;
+let closeApproved = false;
+let quitAfterSave = false;
+
+const journalPage = new URL(
+  VITE_DEV_SERVER_URL || pathToFileURL(path.join(RENDERER_DIST, "index.html")).href
+);
+
+function isJournalPage(value: string) {
+  const url = URL.parse(value);
+  if (!url) return false;
+  url.hash = "";
+  return url.href === journalPage.href;
+}
+
+function trustedSender(event: Pick<IpcMainInvokeEvent, "sender" | "senderFrame">) {
+  const frame = event.senderFrame;
+  return event.sender === win?.webContents && frame && !frame.parent && isJournalPage(frame.url);
+}
+
+function handle(channel: string, callback: Parameters<typeof ipcMain.handle>[1]) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!trustedSender(event)) throw new Error("Untrusted journal window.");
+    return callback(event, ...args);
+  });
+}
 
 function createWindow() {
+  closeHandlerReady = false;
+  closePending = false;
+  closeApproved = false;
+  quitAfterSave = false;
   const displays = screen.getAllDisplays();
   const targetDisplay = displays[DISPLAY_INDEX] || displays[0];
 
@@ -80,11 +185,26 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: false,
       devTools: !app.isPackaged
     }
   });
 
   setupWindowEvents();
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isJournalPage(url)) event.preventDefault();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    const target = URL.parse(url);
+    if (
+      isJournalPage(win?.webContents.getURL() ?? "") &&
+      target &&
+      (target.protocol === "https:" || target.protocol === "http:")
+    ) {
+      void shell.openExternal(target.href).catch(() => {});
+    }
+    return { action: "deny" };
+  });
 
   if (VITE_DEV_SERVER_URL) {
     win.loadURL(VITE_DEV_SERVER_URL);
@@ -102,6 +222,15 @@ function createWindow() {
 function setupWindowEvents() {
   if (!win) return;
 
+  win.on("close", (event) => {
+    if (!closeHandlerReady || closeApproved) return;
+    event.preventDefault();
+    if (!closePending) {
+      closePending = true;
+      win?.webContents.send("prepare-window-close");
+    }
+  });
+
   win.on("maximize", () => {
     win?.webContents.send("window-maximized");
   });
@@ -111,49 +240,92 @@ function setupWindowEvents() {
   });
 
   win.on("closed", () => {
+    fileService.vault.lock();
     win = null;
+  });
+  win.webContents.on("render-process-gone", () => {
+    fileService.vault.lock();
+    closeHandlerReady = false;
+    closePending = false;
   });
 }
 
-// ---------------------- Events from Renderer
+ipcMain.on("register-close-handler", (event) => {
+  if (trustedSender(event)) closeHandlerReady = true;
+});
 
-ipcMain.handle("get-platform", (_event) => {
+ipcMain.on("complete-window-close", (event, saved: boolean) => {
+  if (!trustedSender(event) || !closePending) return;
+  closePending = false;
+  const quit = quitAfterSave;
+  quitAfterSave = false;
+  if (saved !== true) return;
+
+  closeApproved = true;
+  if (quit) app.quit();
+  else win?.close();
+});
+
+// ---------------------- Events from Renderer
+handle("show-spelling-menu", (event, suggestions: string[]) => {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (
+    !window ||
+    !Array.isArray(suggestions) ||
+    suggestions.some((item) => typeof item !== "string")
+  ) {
+    return null;
+  }
+
+  return new Promise<number | "add" | null>((resolve) => {
+    const items: MenuItemConstructorOptions[] = suggestions
+      .slice(0, 5)
+      .map((suggestion, index) => ({
+        label: suggestion,
+        click: () => resolve(index)
+      }));
+    if (items.length) items.push({ type: "separator" });
+    items.push({ label: "Add to Dictionary", click: () => resolve("add") });
+
+    Menu.buildFromTemplate(items).popup({
+      window,
+      callback: () => setImmediate(() => resolve(null))
+    });
+  });
+});
+
+handle("get-platform", (_event) => {
   return process.platform;
 });
 
-// On macOS, hide the traffic light buttons
-// On Windows/Linux, renderer will handle this
-ipcMain.handle("hide-titlebar", (_event) => {
-  if (IS_MAC) {
-    win?.setWindowButtonVisibility(false);
+let pendingTitlebarShow: ReturnType<typeof setTimeout> | undefined;
+
+function setNativeTitlebar(visible: boolean) {
+  const target = win;
+  if (!IS_MAC || !target) return;
+  clearTimeout(pendingTitlebarShow);
+  if (!visible) {
+    target.setWindowButtonVisibility(false);
+    return;
   }
 
-  return null;
-});
+  pendingTitlebarShow = setTimeout(() => {
+    if (target.isDestroyed()) return;
+    target.setWindowButtonVisibility(true);
+    target.setWindowButtonPosition({ x: 15, y: 12 });
+  }, 60);
+}
 
-// On macOS, show the traffic light buttons
-// On Windows/Linux, renderer will handle this
-ipcMain.handle("show-titlebar", (_event) => {
-  if (IS_MAC) {
-    // Wait for transition to complete
-    setTimeout(() => {
-      win?.setWindowButtonVisibility(true);
+handle("hide-titlebar", () => setNativeTitlebar(false));
+handle("show-titlebar", () => setNativeTitlebar(true));
 
-      // Re-apply the traffic light position to prevent drift
-      win?.setWindowButtonPosition({ x: 15, y: 12 });
-    }, 60);
-  }
-
-  return null;
-});
-
-ipcMain.handle("window-minimize", (_event) => {
+handle("window-minimize", (_event) => {
   win?.minimize();
 
   return null;
 });
 
-ipcMain.handle("window-maximize", (_event) => {
+handle("window-maximize", (_event) => {
   if (win?.isMaximized()) {
     win?.unmaximize();
   } else {
@@ -163,32 +335,33 @@ ipcMain.handle("window-maximize", (_event) => {
   return null;
 });
 
-ipcMain.handle("window-close", (_event) => {
+handle("window-close", (_event) => {
   win?.close();
 
   return null;
 });
 
-ipcMain.handle("is-maximized", (_event) => {
+handle("is-maximized", (_event) => {
   return win?.isMaximized();
 });
 
 // Force recalculation of -webkit-app-region drag regions on Linux/Windows
 // by doing a minimal resize. This is a workaround for Electron bug #6970.
-ipcMain.handle("refresh-drag-regions", async (_event) => {
-  if (!win || IS_MAC) return null;
+handle("refresh-drag-regions", async (_event) => {
+  const target = win;
+  if (!target || IS_MAC || target.isMaximized()) return null;
 
-  const bounds = win.getBounds();
-  win.setBounds({ ...bounds, width: bounds.width + 1 });
+  const bounds = target.getBounds();
+  target.setBounds({ ...bounds, width: bounds.width + 1 });
 
   await new Promise((resolve) => setTimeout(resolve, 10));
 
-  win.setBounds(bounds);
+  if (!target.isDestroyed() && !target.isMaximized()) target.setBounds(bounds);
 
   return null;
 });
 
-ipcMain.handle("setup", async (_event) => {
+handle("setup", async (_event) => {
   try {
     const directoryResult = await fileService.createDirectory();
 
@@ -215,107 +388,181 @@ ipcMain.handle("setup", async (_event) => {
   }
 });
 
-ipcMain.handle("save-settings", async (_event, settings: SettingsConfig) => {
+handle("save-settings", async (_event, settings: SettingsConfig) => {
   return fileService.saveSettings(settings);
 });
 
-ipcMain.handle("load-settings", async (_event) => {
-  const result = await fileService.loadSettings();
+handle("load-settings", () =>
+  changeLibrary(async (library) => {
+    const result = await library.loadSettings();
+    if (result.success) {
+      library.vault.lock();
+      fileService = new FileService(result.data?.libraryLocation || defaultRoot, settingsPath);
+    }
+    return result;
+  })
+);
 
-  // If settings were loaded successfully and contain a library location, update the file service
-  if (result.success && result.data && result.data.libraryLocation) {
-    fileService.updateRootPath(result.data.libraryLocation);
-  }
+handle("journal-security-status", () =>
+  useLibrary(async ({ vault }) => ({ success: true, data: await vault.status() }))
+);
 
-  return result;
+handle("journal-open", () =>
+  changeLibrary(async ({ vault }) => {
+    await vault.tryDeviceUnlock();
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-set-device-unlock", (_event, enabled: boolean, credential?: string) =>
+  changeLibrary(async ({ vault }) => {
+    if (typeof enabled !== "boolean") throw new Error("Invalid journal lock setting.");
+    if (enabled) {
+      await verifyJournalCredential(vault, () => vault.setDeviceUnlock(true, credential));
+    } else {
+      await vault.setDeviceUnlock(false);
+    }
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-recovery-key", () => createRecoveryKey());
+
+handle("journal-enable-encryption", (_event, credential: string, recoveryKey: string) =>
+  changeLibrary(async ({ vault }) => {
+    await vault.enable(credential, recoveryKey);
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-unlock", (_event, credential: string) =>
+  changeLibrary(async ({ vault }) => {
+    await verifyJournalCredential(vault, () => vault.unlock(credential));
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-recover", (_event, recoveryKey: string, credential: string) =>
+  changeLibrary(async ({ vault }) => {
+    await vault.recover(recoveryKey, credential);
+    await credentialAttempts.reset(await vault.credentialId());
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-lock", () =>
+  changeLibrary(async ({ vault }) => {
+    vault.lock();
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-remove-originals", () =>
+  changeLibrary(async ({ vault }) => {
+    await vault.removeOriginals();
+    return { success: true, data: await vault.status() };
+  })
+);
+
+handle("journal-backup-status", () =>
+  useLibrary(async (library) => ({ success: true, data: await backups.status(library) }))
+);
+
+handle("journal-backup-choose-folder", async () => {
+  const original = fileService;
+  const selection = await dialog.showOpenDialog({
+    title: "Choose a synced backup folder",
+    properties: ["openDirectory", "createDirectory"]
+  });
+  if (selection.canceled || !selection.filePaths[0]) return { success: true, data: null };
+  return changeLibrary(async (library) => {
+    if (library !== original)
+      throw new Error("The journal library changed. Choose the folder again.");
+    return { success: true, data: await backups.chooseFolder(library, selection.filePaths[0]) };
+  });
 });
 
-ipcMain.handle("get-entries", async (_event) => {
-  return fileService.readAllEntries();
-});
+handle("journal-backup-enable", (_event, enabled: boolean) =>
+  changeLibrary(async (library) => {
+    if (typeof enabled !== "boolean") throw new Error("Invalid backup setting.");
+    return { success: true, data: await backups.setEnabled(library, enabled) };
+  })
+);
 
-ipcMain.handle("get-entry", async (_event, date: Date) => {
-  return fileService.getEntry(date);
-});
+handle("journal-backup-prepare", (_event, manual: boolean) =>
+  changeLibrary(async (library) => ({
+    success: true,
+    data: await backups.prepare(library, manual === true)
+  }))
+);
 
-ipcMain.handle("save-entry", async (_event, entry: JournalEntry) => {
-  const fileName = convertDateToFile(entry.date);
-
-  if (!fileName) {
-    return {
-      success: false,
-      error: "Entry in data received is not a Date"
-    };
-  }
-
-  return await fileService.writeFile(fileName, entry.content);
-});
-
-ipcMain.handle("get-previous-entry", async (_event, date: Date) => {
-  const previousDate = getPreviousDate(date);
-
-  if (!previousDate) {
-    return {
-      success: false,
-      error: "Entry in data received is not a Date"
-    };
-  }
-
-  return fileService.getEntry(previousDate);
-});
-
-ipcMain.handle("get-next-entry", async (_event, date: Date) => {
-  const nextDate = getNextDate(date);
-
-  if (!nextDate) {
-    return {
-      success: false,
-      error: "Entry in data received is not a Date"
-    };
-  }
-
-  if (isFutureDate(nextDate)) {
-    return {
-      success: false,
-      error: "Cannot write to future dates"
-    };
-  }
-
-  return fileService.getEntry(nextDate);
-});
-
-ipcMain.handle("choose-library", async (_event) => {
+handle("journal-backup-publish", async (_event, ticket: string) => {
   try {
+    return { success: true, data: await backups.publish(ticket) };
+  } catch (error) {
+    return operationError(error);
+  }
+});
+
+handle("get-entries", () => useLibrary((library) => library.readAllEntries()));
+
+handle("get-entry-dates", () => useLibrary((library) => library.readEntryDates()));
+
+handle("get-entry", (_event, date: Date) => useLibrary((library) => library.getEntry(date)));
+
+handle("save-entry", (_event, entry: JournalEntry) => {
+  const fileName = convertDateToFile(entry?.date);
+  if (!fileName || typeof entry.content !== "string") {
+    return operationError(new Error("The entry must contain a date and text."));
+  }
+  return useLibrary((library) => library.writeFile(fileName, entry.content));
+});
+
+handle("get-previous-entry", (_event, date: Date) => {
+  const previousDate = getPreviousDate(date);
+  if (!previousDate) return operationError(new Error("Entry in data received is not a Date"));
+  return useLibrary((library) => library.getEntry(previousDate));
+});
+
+handle("get-next-entry", (_event, date: Date) => {
+  const nextDate = getNextDate(date);
+  if (!nextDate) return operationError(new Error("Entry in data received is not a Date"));
+  if (isFutureDate(nextDate)) return operationError(new Error("Cannot write to future dates"));
+  return useLibrary((library) => library.getEntry(nextDate));
+});
+
+handle("choose-library", () =>
+  changeLibrary(async (previous) => {
     const result = await dialog.showOpenDialog({
       properties: ["openDirectory"],
       title: "Choose Library Location"
     });
-
     if (result.canceled || result.filePaths.length === 0) {
       return { success: true, data: null };
     }
 
     const selectedPath = result.filePaths[0];
+    const candidate = new FileService(selectedPath, settingsPath);
+    const directoryResult = await candidate.createDirectory();
+    if (!directoryResult.success) return directoryResult;
 
-    // Update the file service to use the new path
-    fileService.updateRootPath(selectedPath);
+    await candidate.vault.tryDeviceUnlock();
+    const security = await candidate.vault.status();
+    const entry =
+      security.state === "unprotected" || security.state === "unlocked"
+        ? await candidate.getEntry(new Date())
+        : { success: true as const, data: null };
+    if (!entry.success) return entry;
 
-    // Create the journaler directory if it doesn't exist
-    const directoryResult = await fileService.createDirectory();
+    previous.vault.lock();
+    fileService = candidate;
+    return { success: true, data: { libraryLocation: selectedPath, entry: entry.data, security } };
+  })
+);
 
-    if (!directoryResult.success) {
-      return directoryResult;
-    }
-
-    return { success: true, data: selectedPath };
-  } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : "Unknown error";
-    return { success: false, error: errorMessage };
-  }
-});
-
-ipcMain.handle("export-entries", async (_event) => {
-  try {
+handle("export-entries", () =>
+  useLibrary(async (library) => {
+    await library.vault.entryDirectory();
     const result = await dialog.showSaveDialog({
       title: "Export Journal Entries",
       defaultPath: "journaler-export.zip",
@@ -326,148 +573,36 @@ ipcMain.handle("export-entries", async (_event) => {
       return { success: false, error: "cancelled" };
     }
 
-    return await fileService.exportEntries(result.filePath);
-  } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : "Unknown error";
-    return { success: false, error: errorMessage };
-  }
-});
+    return library.exportEntries(result.filePath);
+  })
+);
 
-ipcMain.handle("print-entries", async (_event, fontSize: number, fontFamily: string) => {
-  try {
-    // Show save dialog for PDF
-    const result = await dialog.showSaveDialog({
-      title: "Save Journal as PDF",
-      defaultPath: "journal-entries.pdf",
-      filters: [{ name: "PDF Document", extensions: ["pdf"] }]
-    });
-
-    if (result.canceled || !result.filePath) {
-      return { success: false, error: "cancelled" };
-    }
-
-    // Generate the HTML content
-    const htmlResult = await fileService.generatePrintableHTML(fontSize, fontFamily);
-
-    if (!htmlResult.success) {
-      return htmlResult;
-    }
-
-    // Create a hidden browser window to generate PDF
-    const printWindow = new BrowserWindow({
-      show: false,
-      webPreferences: {
-        nodeIntegration: false,
-        contextIsolation: true
-      }
-    });
-
-    // Load the HTML content
-    await printWindow.loadURL(
-      `data:text/html;charset=utf-8,${encodeURIComponent(htmlResult.data)}`
-    );
-
-    // Wait for page to load
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-
-    // Generate PDF
-    const pdfData = await printWindow.webContents.printToPDF({
-      printBackground: true,
-      margins: {
-        top: 1,
-        bottom: 1,
-        left: 1,
-        right: 1
-      },
-      pageSize: "Letter"
-    });
-
-    // Save the PDF to the chosen location
-    await fsPromises.writeFile(result.filePath, pdfData);
-
-    // Close the window
-    printWindow.close();
-
-    return { success: true };
-  } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : "Unknown error";
-    return { success: false, error: errorMessage };
-  }
-});
-
-ipcMain.handle(
-  "print-current-entry",
-  async (_event, date: Date, fontSize: number, fontFamily: string) => {
-    try {
-      // Show save dialog for PDF
-      const result = await dialog.showSaveDialog({
-        title: "Save Entry as PDF",
-        defaultPath: "journal-entry.pdf",
-        filters: [{ name: "PDF Document", extensions: ["pdf"] }]
-      });
-
-      if (result.canceled || !result.filePath) {
-        return { success: false, error: "cancelled" };
-      }
-
-      // Generate the HTML content for the current entry
-      const htmlResult = await fileService.generatePrintableHTMLForEntry(
-        date,
-        fontSize,
-        fontFamily
-      );
-
-      if (!htmlResult.success) {
-        return htmlResult;
-      }
-
-      // Create a hidden browser window to generate PDF
-      const printWindow = new BrowserWindow({
-        show: false,
-        webPreferences: {
-          nodeIntegration: false,
-          contextIsolation: true
-        }
-      });
-
-      // Load the HTML content
-      await printWindow.loadURL(
-        `data:text/html;charset=utf-8,${encodeURIComponent(htmlResult.data)}`
-      );
-
-      // Wait for page to load
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-
-      // Generate PDF
-      const pdfData = await printWindow.webContents.printToPDF({
-        printBackground: true,
-        margins: {
-          top: 1,
-          bottom: 1,
-          left: 1,
-          right: 1
-        },
-        pageSize: "Letter"
-      });
-
-      // Save the PDF to the chosen location
-      await fsPromises.writeFile(result.filePath, pdfData);
-
-      // Close the window
-      printWindow.close();
-
-      return { success: true };
-    } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : "Unknown error";
-      return { success: false, error: errorMessage };
-    }
-  }
+handle("print-entries", () =>
+  useLibrary(async (library) => {
+    await library.vault.entryDirectory();
+    return exportJournalPdf(library);
+  })
+);
+handle("print-current-entry", (_event, date: Date) =>
+  useLibrary(async (library) => {
+    await library.vault.entryDirectory();
+    return exportJournalPdf(library, date);
+  })
 );
 
 // ---------------------- App Ready
 
 app.whenReady().then(async () => {
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
   createWindow();
+
+  app.on("second-instance", () => {
+    if (win?.isMinimized()) win.restore();
+    win?.focus();
+  });
 
   // On macOS it's common to re-create a window in the app when the
   // dock icon is clicked and there are no other windows open.
@@ -479,6 +614,12 @@ app.whenReady().then(async () => {
 });
 
 // ---------------------- App Close
+app.on("before-quit", (event) => {
+  if (!win || !closeHandlerReady || closeApproved) return;
+  event.preventDefault();
+  quitAfterSave = true;
+  win.close();
+});
 
 // Quit when all windows are closed, except on macOS. There, it's common
 // for applications and their menu bar to stay active until the user quits

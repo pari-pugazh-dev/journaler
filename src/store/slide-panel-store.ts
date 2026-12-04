@@ -1,42 +1,16 @@
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
-
-export type SlidePanelType = "none" | "settings" | "metrics";
+import { ref } from "vue";
 
 export const useSlidePanelStore = defineStore("slide-panel", () => {
-  // ------------------------ Variables
+  const isVisible = ref(false);
 
-  const activePanel = ref<SlidePanelType>("none");
-
-  // ------------------------ Computed
-
-  const isVisible = computed(() => activePanel.value !== "none");
-
-  // ------------------------ Functions
-
-  const setActivePanel = (panel: SlidePanelType) => {
-    activePanel.value = panel;
-  };
-
-  const togglePanel = (panel: SlidePanelType) => {
-    if (activePanel.value === panel) {
-      activePanel.value = "none";
-    } else {
-      activePanel.value = panel;
-    }
+  const toggle = () => {
+    isVisible.value = !isVisible.value;
   };
 
   const close = () => {
-    activePanel.value = "none";
+    isVisible.value = false;
   };
 
-  // ------------------------ Return
-
-  return {
-    activePanel,
-    isVisible,
-    setActivePanel,
-    togglePanel,
-    close
-  };
+  return { isVisible, toggle, close };
 });

@@ -2,11 +2,10 @@
   <div
     v-if="showScrollbar"
     class="custom-scrollbar"
-    :class="{ 'scrollbar-isVisible': isVisible }"
+    :class="{ 'scrollbar-isVisible': isVisible, 'scrollbar-in-panel': !alignToViewport }"
     :style="{
       top: `${containerTop}px`,
-      height: `${containerHeight}px`,
-      right: `${containerRight}px`
+      height: `${containerHeight}px`
     }"
     @mousedown="handleTrackClick"
     @mouseenter="handleMouseEnter">
@@ -41,7 +40,6 @@ const clientHeight = ref(0);
 const scrollTop = ref(0);
 const containerTop = ref(0);
 const containerHeight = ref(0);
-const containerRight = ref(0);
 
 // ---------- Track Drag State
 
@@ -103,14 +101,8 @@ const updateScrollMetrics = () => {
   scrollHeight.value = props.scrollContainer.scrollHeight;
   clientHeight.value = props.scrollContainer.clientHeight;
   scrollTop.value = props.scrollContainer.scrollTop;
-  containerTop.value = rect.top;
+  containerTop.value = props.alignToViewport ? rect.top : 0;
   containerHeight.value = rect.height;
-
-  if (props.alignToViewport) {
-    containerRight.value = 8;
-  } else {
-    containerRight.value = window.innerWidth - rect.right + 8;
-  }
 };
 
 // ------------------------ Event Handlers
@@ -258,10 +250,15 @@ watch(
 <style scoped>
 .custom-scrollbar {
   position: fixed;
+  right: 8px;
   width: 6px;
   z-index: 100;
   opacity: 0;
   transition: opacity 0.3s ease;
+}
+
+.custom-scrollbar.scrollbar-in-panel {
+  position: absolute;
 }
 
 .custom-scrollbar.scrollbar-isVisible {

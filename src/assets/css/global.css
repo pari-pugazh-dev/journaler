@@ -91,6 +91,28 @@ Tiptap (Editor)
   @apply outline-none;
   padding-bottom: 50vh;
 
+  ol,
+  ul {
+    @apply ps-7;
+  }
+
+  ol {
+    @apply list-decimal;
+  }
+
+  ul {
+    @apply list-disc;
+  }
+
+  li {
+    color: var(--color-zinc-700);
+  }
+
+  .misspelled-word {
+    text-decoration: underline wavy #ef4444;
+    text-underline-offset: 0.15em;
+  }
+
   /* Default: all paragraphs are dark (focus mode off) */
   p {
     @apply text-zinc-700 transition-colors duration-200 dark:text-zinc-300;
@@ -130,6 +152,10 @@ Tiptap (Editor)
   &.focus-mode p.active-paragraph::selection {
     @apply bg-blue-100 text-zinc-700;
   }
+}
+
+.dark .tiptap li {
+  color: var(--color-zinc-300);
 }
 
 /* Dark mode selection styles (must be outside .tiptap block) */

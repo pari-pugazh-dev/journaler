@@ -34,6 +34,13 @@
           </p>
 
           <p
+            v-else-if="isLoading || loadError"
+            class="px-4 py-6 text-center text-sm text-zinc-400 dark:text-zinc-500"
+            role="status">
+            {{ isLoading ? "Searching…" : loadError }}
+          </p>
+
+          <p
             v-else-if="results.length === 0"
             class="px-4 py-6 text-center text-sm text-zinc-400 dark:text-zinc-500">
             No matches
@@ -80,22 +87,38 @@
 import { searchEntries, type SearchMatch } from "@/lib/search/search-entries";
 import { useJournalStore } from "@/store/journal-store";
 import { useSearchStore } from "@/store/search-store";
+import { useSettingsStore } from "@/store/settings-store";
+import type { JournalEntry } from "@shared/types/journal-entry";
+import { convertDateToFile } from "@shared/utils/date-utils";
 import { useDebounceFn } from "@vueuse/core";
+import { Search as IconSearch } from "lucide-vue-next";
 import { computed, nextTick, ref, watch } from "vue";
-import IconSearch from "~icons/mdi/magnify";
 
 // ------------------------ Variables
 
 const searchStore = useSearchStore();
 const journalStore = useJournalStore();
+const settingsStore = useSettingsStore();
 
 const inputRef = ref<HTMLInputElement | null>(null);
 const resultRefs = ref<(HTMLElement | null)[]>([]);
 const debouncedQuery = ref("");
+const entries = ref<JournalEntry[]>([]);
+const isLoading = ref(false);
+const loadError = ref("");
 
 const hasQuery = computed(() => debouncedQuery.value.trim().length > 0);
 
-const results = computed(() => searchEntries(journalStore.allEntries, debouncedQuery.value));
+const results = computed(() => {
+  if (isLoading.value || loadError.value) return [];
+
+  const searchable = new Map(entries.value.map((entry) => [convertDateToFile(entry.date), entry]));
+  const current = journalStore.current;
+  if (current) searchable.set(convertDateToFile(current.date), current);
+  for (const draft of journalStore.draftEntries)
+    searchable.set(convertDateToFile(draft.date), draft);
+  return searchEntries([...searchable.values()], debouncedQuery.value);
+});
 
 // ------------------------ Functions
 
@@ -115,15 +138,18 @@ const setResultRef = (el: unknown, index: number) => {
 };
 
 const openMatch = async (match: SearchMatch) => {
+  const query = debouncedQuery.value;
+  const library = settingsStore.libraryLocation;
   searchStore.close();
 
-  await journalStore.getEntry(match.date);
-
-  // Set after getEntry so reveal maps against the loaded entry, not the previous one.
-  searchStore.setPendingReveal({
-    startOffset: match.startOffset,
-    endOffset: match.endOffset
-  });
+  const current = journalStore.current;
+  if (
+    (!current || convertDateToFile(current.date) !== convertDateToFile(match.date)) &&
+    !(await journalStore.getEntry(match.date))
+  )
+    return;
+  if (settingsStore.libraryLocation === library)
+    searchStore.setPendingReveal({ match, query, library });
 };
 
 const onOverlayKeydown = (event: KeyboardEvent) => {
@@ -156,25 +182,31 @@ const onOverlayKeydown = (event: KeyboardEvent) => {
   }
 };
 
-const refreshLibraryInBackground = () => {
-  void journalStore.getAllEntries().then(() => {
-    // Keep unsaved current entry text searchable after a disk refresh.
-    const current = journalStore.current;
-
-    if (!current) return;
-
-    const index = journalStore.allEntries.findIndex(
-      (e) => e.date.getTime() === current.date.getTime()
-    );
-    if (index >= 0) {
-      journalStore.allEntries[index] = current;
-    } else if (current.content.trim() !== "") {
-      journalStore.allEntries.push(current);
-    }
-  });
-};
-
 // ------------------------ Watch
+watch(
+  [() => searchStore.isOpen, hasQuery, () => settingsStore.libraryLocation],
+  async ([open, query], _previous, onCleanup) => {
+    entries.value = [];
+    loadError.value = "";
+    isLoading.value = open && query;
+    if (!isLoading.value) return;
+
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    try {
+      const result = await journalStore.readSearchEntries();
+      if (cancelled) return;
+      if (result?.success) entries.value = result.data;
+      else loadError.value = "Could not search the journal library.";
+    } catch {
+      if (!cancelled) loadError.value = "Could not search the journal library.";
+    } finally {
+      if (!cancelled) isLoading.value = false;
+    }
+  }
+);
 
 watch(
   () => searchStore.isOpen,
@@ -187,7 +219,6 @@ watch(
     }
 
     debouncedQuery.value = "";
-    refreshLibraryInBackground();
 
     await nextTick();
 

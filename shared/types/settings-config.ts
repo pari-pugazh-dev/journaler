@@ -7,5 +7,7 @@ export interface SettingsConfig {
   textWidth: number;
   paragraphSpacing: number;
   fontSize: number;
+  spellcheck: boolean;
+  spellcheckWords: string[];
   libraryLocation: string;
 }

@@ -1,14 +1,16 @@
+import { createSaveQueue } from "@/lib/save-queue";
+import { DEFAULT_SETTINGS } from "@shared/constants/settings-defaults";
 import { type AccentColor } from "@shared/types/accent-color";
 import { type SettingsConfig } from "@shared/types/settings-config";
 import { type ThemeType } from "@shared/types/theme-type";
 import { defineStore } from "pinia";
 import { ref, watch } from "vue";
+import { toast } from "vue-sonner";
 
 export const useSettingsStore = defineStore("settings", () => {
   // ------------------------ Theme
-  // Note: Placeholder values - real defaults come from backend
 
-  const theme = ref<ThemeType>("auto");
+  const theme = ref<ThemeType>(DEFAULT_SETTINGS.theme);
 
   const setTheme = (value: ThemeType) => {
     theme.value = value;
@@ -16,7 +18,7 @@ export const useSettingsStore = defineStore("settings", () => {
 
   // ------------------------ Accent Color
 
-  const accentColor = ref<AccentColor>("green");
+  const accentColor = ref<AccentColor>(DEFAULT_SETTINGS.accentColor);
 
   const setAccentColor = (value: AccentColor) => {
     accentColor.value = value;
@@ -24,7 +26,7 @@ export const useSettingsStore = defineStore("settings", () => {
 
   // ------------------------ Text Width
 
-  const textWidth = ref<number>(640);
+  const textWidth = ref<number>(DEFAULT_SETTINGS.textWidth);
 
   const setTextWidth = (value: number) => {
     textWidth.value = value;
@@ -32,7 +34,7 @@ export const useSettingsStore = defineStore("settings", () => {
 
   // ------------------------ Paragraph Spacing
 
-  const paragraphSpacing = ref<number>(20);
+  const paragraphSpacing = ref<number>(DEFAULT_SETTINGS.paragraphSpacing);
 
   const setParagraphSpacing = (value: number) => {
     paragraphSpacing.value = value;
@@ -40,15 +42,25 @@ export const useSettingsStore = defineStore("settings", () => {
 
   // ------------------------ Font Size
 
-  const fontSize = ref<number>(20);
+  const fontSize = ref<number>(DEFAULT_SETTINGS.fontSize);
 
   const setFontSize = (value: number) => {
     fontSize.value = value;
   };
 
+  const spellcheck = ref(DEFAULT_SETTINGS.spellcheck);
+  const spellcheckWords = ref(DEFAULT_SETTINGS.spellcheckWords);
+
+  const addSpellingWord = (word: string) => {
+    const normalized = word.toLowerCase();
+    if (!spellcheckWords.value.includes(normalized)) {
+      spellcheckWords.value = [...spellcheckWords.value, normalized];
+    }
+  };
+
   // ------------------------ Library Location
 
-  const libraryLocation = ref("");
+  const libraryLocation = ref(DEFAULT_SETTINGS.libraryLocation);
 
   const setLibraryLocation = (value: string) => {
     libraryLocation.value = value;
@@ -62,53 +74,44 @@ export const useSettingsStore = defineStore("settings", () => {
     textWidth,
     paragraphSpacing,
     fontSize,
+    spellcheck,
+    spellcheckWords,
     libraryLocation
   };
 
   const isLoading = ref(false);
-  const isSaving = ref(false);
-
-  const saveSettings = async () => {
-    if (isLoading.value || isSaving.value) return;
-
-    isSaving.value = true;
-
-    try {
-      const settings: SettingsConfig = {
-        theme: theme.value,
-        accentColor: accentColor.value,
-        textWidth: textWidth.value,
-        paragraphSpacing: paragraphSpacing.value,
-        fontSize: fontSize.value,
-        libraryLocation: libraryLocation.value
-      };
-
-      if (window.ipcRenderer) {
-        const result = await window.ipcRenderer.saveSettings(settings);
-
-        if (!result.success) {
-          console.error("Failed to save settings:", result.error);
-        }
-
-        return result;
+  const saves = createSaveQueue(async (_key: string, settings: SettingsConfig) => {
+    return (
+      (await window.ipcRenderer?.saveSettings(settings)) ?? {
+        success: false,
+        error: "Settings storage is unavailable."
       }
+    );
+  });
 
-      return { success: false, error: "IPC not available" };
-    } finally {
-      isSaving.value = false;
+  const flushSettings = async () => {
+    const result = await saves.flush();
+    if (!result.success) {
+      toast.error("Could not save settings", {
+        id: "settings-save-error",
+        description: result.error,
+        action: { label: "Retry", onClick: () => void flushSettings() }
+      });
+    } else {
+      toast.dismiss("settings-save-error");
+    }
+    return result;
+  };
+
+  const handleSettingsResponse = (settings: SettingsConfig) => {
+    for (const key of Object.keys(settingsRefs) as (keyof SettingsConfig)[]) {
+      hydrateSetting(key, settings);
     }
   };
 
-  const handleSettingsResponse = (data: SettingsConfig) => {
-    const settings = data;
-
-    theme.value = settings.theme;
-    accentColor.value = settings.accentColor ?? "green";
-    textWidth.value = settings.textWidth;
-    paragraphSpacing.value = settings.paragraphSpacing;
-    fontSize.value = settings.fontSize;
-    libraryLocation.value = settings.libraryLocation;
-  };
+  function hydrateSetting<Key extends keyof SettingsConfig>(key: Key, settings: SettingsConfig) {
+    settingsRefs[key].value = settings[key] ?? DEFAULT_SETTINGS[key];
+  }
 
   const loadSettings = async () => {
     if (isLoading.value) {
@@ -151,11 +154,24 @@ export const useSettingsStore = defineStore("settings", () => {
     }
   };
 
-  watch(Object.values(settingsRefs), () => {
-    if (!isLoading.value) {
-      saveSettings();
-    }
-  });
+  watch(
+    Object.values(settingsRefs),
+    () => {
+      if (isLoading.value || !window.ipcRenderer) return;
+      saves.schedule("settings", {
+        theme: theme.value,
+        accentColor: accentColor.value,
+        textWidth: textWidth.value,
+        paragraphSpacing: paragraphSpacing.value,
+        fontSize: fontSize.value,
+        spellcheck: spellcheck.value,
+        spellcheckWords: [...spellcheckWords.value],
+        libraryLocation: libraryLocation.value
+      });
+      void flushSettings();
+    },
+    { flush: "sync" }
+  );
 
   // ------------------------ Return
 
@@ -170,9 +186,12 @@ export const useSettingsStore = defineStore("settings", () => {
     setParagraphSpacing,
     fontSize,
     setFontSize,
+    spellcheck,
+    spellcheckWords,
+    addSpellingWord,
     libraryLocation,
     setLibraryLocation,
-    saveSettings,
+    flushSettings,
     loadSettings
   };
 });

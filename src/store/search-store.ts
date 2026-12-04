@@ -1,9 +1,11 @@
+import type { SearchMatch } from "@/lib/search/search-entries";
 import { defineStore } from "pinia";
 import { ref } from "vue";
 
 export interface PendingReveal {
-  startOffset: number;
-  endOffset: number;
+  match: SearchMatch;
+  query: string;
+  library: string;
 }
 
 export const useSearchStore = defineStore("search", () => {

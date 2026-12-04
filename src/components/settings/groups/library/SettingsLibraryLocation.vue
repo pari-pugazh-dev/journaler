@@ -7,7 +7,8 @@
 
     <Button
       variant="outline"
-      @click="handleChooseFile">
+      :disabled="journalStore.editingPaused"
+      @click="journalStore.chooseLibrary">
       Choose
     </Button>
   </div>
@@ -25,20 +26,6 @@ const journalStore = useJournalStore();
 const displayPath = computed(() => {
   return settingsStore.libraryLocation || "Default (Documents)";
 });
-
-const handleChooseFile = async () => {
-  if (window.ipcRenderer) {
-    const result = await window.ipcRenderer.chooseLibrary();
-
-    if (result.success && result.data) {
-      // Update settings with new library location
-      settingsStore.setLibraryLocation(result.data);
-
-      // Rescan the library - get all entries and today's entry
-      await journalStore.rescanLibrary();
-    }
-  }
-};
 </script>
 
 <style scoped></style>

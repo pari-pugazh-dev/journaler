@@ -20,7 +20,13 @@ const journalStore = useJournalStore();
 // ------------------------ Computed
 
 const entries = computed(() => {
-  return journalStore.allEntries.filter((entry) => entry.content !== "").map((entry) => entry.date);
+  const current = journalStore.current;
+  if (!current) return journalStore.entryDates;
+
+  const dates = journalStore.entryDates.filter(
+    (date) => date.toDateString() !== current.date.toDateString()
+  );
+  return current.content === "" ? dates : [...dates, current.date];
 });
 
 const currentDate = computed(() => {
@@ -31,7 +37,7 @@ const currentDate = computed(() => {
 
 const handleDateSelected = async (date: CalendarDate) => {
   await journalStore.getEntry(new Date(date.year, date.month - 1, date.day));
-  await journalStore.getAllEntries();
+  await journalStore.loadEntryDates();
 };
 </script>
 

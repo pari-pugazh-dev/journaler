@@ -20,7 +20,7 @@ Simple, private and free. Not a bad combination!
 
 ## Why Did You Make This?
 
-This year, I wanted to start a daily writing habit but couldn't find an existing app that fit my specific needs. I knew I wanted something simple, without a bunch of overwhelming dials and buttons everywhere distracting me from the actual writing. But I also wanted tight calendar integration so I could easily jump between days and see some motivating metrics (how much I'm writing, streak counts, that sort of thing).
+This year, I wanted to start a daily writing habit but couldn't find an existing app that fit my specific needs. I knew I wanted something simple, without a bunch of overwhelming dials and buttons everywhere distracting me from the actual writing. But I also wanted tight calendar integration so I could easily jump between days.
 
 Not finding what I needed and being a software developer by profession, I decided to build my ideal journaling app myself.
 
@@ -40,13 +40,13 @@ After using it for a while, I thought others might find it useful too. I've bene
 
 - **Global Search** - Find a word or phrase across all entries with Cmd/Ctrl+F. Jump straight to that day.
 
-- **Writing Metrics** - Track your streak, word counts, and writing activity over time.
-
 - **Export Your Journal** - Export all entries as a zip file anytime.
 
 - **Print Entries** - Print individual entries or your entire journal at once.
 
 - **Focus Mode** - A distraction-free writing experience when you need it.
+
+- **Offline Spell Check** - A bundled US English dictionary underlines misspelled words as you type. Right-click for suggestions or to add a word to your dictionary.
 
 - **Light and Dark Modes** - Easy on the eyes, day or night.
 

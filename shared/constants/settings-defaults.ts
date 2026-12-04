@@ -6,5 +6,7 @@ export const DEFAULT_SETTINGS: SettingsConfig = {
   textWidth: 640,
   paragraphSpacing: 4,
   fontSize: 16,
+  spellcheck: true,
+  spellcheckWords: [],
   libraryLocation: ""
 };

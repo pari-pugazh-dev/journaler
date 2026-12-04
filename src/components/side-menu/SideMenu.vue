@@ -1,17 +1,13 @@
 <template>
-  <Transition
-    enter-active-class="transition-transform duration-50 ease-out"
-    leave-active-class="transition-transform duration-50 ease-in"
-    enter-from-class="-translate-x-full"
-    enter-to-class="translate-x-0"
-    leave-from-class="translate-x-0"
-    leave-to-class="-translate-x-full">
-    <nav
-      v-show="sideMenuStore.isVisible"
-      class="relative h-full w-auto">
+  <nav
+    id="side-menu"
+    :inert="!sideMenuStore.isVisible"
+    class="h-full">
+    <div class="relative h-full">
       <div
         ref="scrollContainer"
-        class="scroll-container flex min-h-full flex-col items-start justify-between border-r-1 border-zinc-200 bg-zinc-100 p-6 select-none dark:border-zinc-800 dark:bg-zinc-900">
+        class="scroll-container flex min-h-full max-w-none flex-col items-center justify-between border-r-1 border-zinc-200 bg-zinc-100 p-6 select-none dark:border-zinc-800 dark:bg-zinc-900"
+        :class="{ 'pt-10': isMac }">
         <div class="flex w-full grow flex-col items-center justify-start">
           <SideMenuAppInfo />
 
@@ -54,8 +50,8 @@
       <CustomScrollbar
         :scroll-container="scrollContainer"
         :align-to-viewport="false" />
-    </nav>
-  </Transition>
+    </div>
+  </nav>
 </template>
 
 <script setup lang="ts">
@@ -66,6 +62,7 @@ import SideMenuEntryInfo from "@/components/side-menu/SideMenuEntryInfo.vue";
 import SideMenuOptions from "@/components/side-menu/SideMenuOptions.vue";
 import { Separator } from "@/components/ui/separator";
 import Switch from "@/components/ui/switch/Switch.vue";
+import { usePlatform } from "@/composables/use-platform";
 import { useEditorStore } from "@/store/editor-store";
 import { useSideMenuStore } from "@/store/side-menu-store";
 import { ref } from "vue";
@@ -73,6 +70,7 @@ import { ref } from "vue";
 // ------------------------ Variables
 
 const scrollContainer = ref(null);
+const { isMac } = usePlatform();
 const sideMenuStore = useSideMenuStore();
 const editorStore = useEditorStore();
 </script>

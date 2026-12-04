@@ -107,10 +107,9 @@ import {
 } from "@/components/ui/select";
 import { CalendarDate, getDayOfWeek, getLocalTimeZone } from "@internationalized/date";
 import { isFutureDate as isFutureDateLib, isToday as isTodayLib } from "@shared/utils/date-utils";
+import { ChevronLeft as IconChevronLeft, ChevronRight as IconChevronRight } from "lucide-vue-next";
 import type { AcceptableValue } from "reka-ui";
 import { computed, type PropType, ref, watch } from "vue";
-import IconChevronLeft from "~icons/mdi/chevron-left";
-import IconChevronRight from "~icons/mdi/chevron-right";
 
 // ------------------------ Props
 
